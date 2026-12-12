@@ -1,0 +1,13 @@
+{
+  "intro": "Play your playlists, liked tracks and personal wave on Yandex Music.",
+  "needs": [
+    "A Yandex Music OAuth token"
+  ],
+  "next": "Open Yandex Music and select a playlist.",
+  "fields": {
+    "token": {
+      "help": "Use the token from your Yandex Music account.",
+      "required": true
+    }
+  }
+}

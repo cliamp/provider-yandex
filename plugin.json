@@ -2,8 +2,8 @@
   "abi": 1,
   "id": "yandex",
   "name": "Yandex Music",
-  "version": "1.0.0",
-  "description": "Yandex Music music provider for cliamp",
+  "version": "1.1.0",
+  "description": "Play your playlists, liked tracks and personal wave on Yandex Music.",
   "permissions": [
     "provider",
     "http",
@@ -25,7 +25,7 @@
   "fields": [
     {
       "key": "token",
-      "label": "Token",
+      "label": "OAuth token",
       "secret": true
     }
   ]
