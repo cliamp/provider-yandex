@@ -1,0 +1,32 @@
+{
+  "abi": 1,
+  "id": "yandex",
+  "name": "Yandex Music",
+  "version": "1.0.0",
+  "description": "Yandex Music music provider for cliamp",
+  "permissions": [
+    "provider",
+    "http",
+    "credentials"
+  ],
+  "commands": [
+    "check"
+  ],
+  "provider": {
+    "features": [
+      "search",
+      "refresh",
+      "resolve",
+      "favorite",
+      "report"
+    ],
+    "legacy_prefix": "yandex:track:"
+  },
+  "fields": [
+    {
+      "key": "token",
+      "label": "Token",
+      "secret": true
+    }
+  ]
+}
