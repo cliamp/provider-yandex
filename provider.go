@@ -337,6 +337,7 @@ func (p *Provider) toPlaylistTracks(remote []track) []playlist.Track {
 			Artist:       joinArtists(t.Artists),
 			Album:        joinAlbums(t.Albums),
 			Year:         albumYear(t.Albums),
+			AlbumArtURL:  albumCoverURL(t.Albums),
 			DurationSecs: millisToSeconds(t.DurationMs),
 			Unplayable:   !t.Available,
 			Stream:       true, // resolved to a buffered HTTP stream at play time
@@ -547,6 +548,31 @@ func albumYear(albums []album) int {
 		}
 	}
 	return 0
+}
+
+// albumCoverURL returns the first album cover the response carries. Yandex
+// hands out a template whose "%%" placeholder selects the size, usually on the
+// avatars.yandex.net host; the scheme is added or upgraded so the daemon can
+// publish it, since only HTTPS URLs are accepted.
+func albumCoverURL(albums []album) string {
+	for _, a := range albums {
+		uri := strings.TrimSpace(a.CoverURI)
+		if uri == "" {
+			continue
+		}
+		uri = strings.ReplaceAll(uri, "%%", "400x400")
+		switch {
+		case strings.HasPrefix(uri, "//"):
+			return "https:" + uri
+		case strings.HasPrefix(uri, "http://"):
+			return "https://" + strings.TrimPrefix(uri, "http://")
+		case strings.HasPrefix(uri, "https://"):
+			return uri
+		default:
+			return "https://" + uri
+		}
+	}
+	return ""
 }
 
 func millisToSeconds(ms int) int {

@@ -178,7 +178,10 @@ func TestTrackConversion(t *testing.T) {
 			Available:  true,
 			DurationMs: 215500,
 			Artists:    []artist{{ID: "1", Name: "Alpha"}, {Name: "Beta"}},
-			Albums:     []album{{ID: 10, Title: "Album One", Year: 2020}},
+			Albums: []album{{
+				ID: 10, Title: "Album One", Year: 2020,
+				CoverURI: "avatars.yandex.net/get-music-content/7548376/934e66e2.a.10101-6/%%",
+			}},
 		},
 		{ID: "", Title: "no id"},
 		{ID: "1002", Error: &apiError{Name: "not-found"}},
@@ -211,6 +214,9 @@ func TestTrackConversion(t *testing.T) {
 	if got.DurationSecs != 216 {
 		t.Errorf("DurationSecs = %d, want 216", got.DurationSecs)
 	}
+	if want := "https://avatars.yandex.net/get-music-content/7548376/934e66e2.a.10101-6/400x400"; got.AlbumArtURL != want {
+		t.Errorf("AlbumArtURL = %q, want %q", got.AlbumArtURL, want)
+	}
 	if got.Meta(provider.MetaYandexID) != "1001" {
 		t.Errorf("Meta = %q, want %q", got.Meta(provider.MetaYandexID), "1001")
 	}
@@ -219,6 +225,33 @@ func TestTrackConversion(t *testing.T) {
 	}
 	if got.Unplayable {
 		t.Error("URI track should not be marked Unplayable")
+	}
+}
+
+func TestAlbumCoverURL(t *testing.T) {
+	cases := []struct {
+		name   string
+		albums []album
+		want   string
+	}{
+		{"template", []album{{CoverURI: "avatars.yandex.net/get-music-content/1/a/%%"}},
+			"https://avatars.yandex.net/get-music-content/1/a/400x400"},
+		{"protocol relative", []album{{CoverURI: "//avatars.yandex.net/get-music-content/1/a/%%"}},
+			"https://avatars.yandex.net/get-music-content/1/a/400x400"},
+		{"plain http upgraded", []album{{CoverURI: "http://avatars.yandex.net/get-music-content/1/a/%%"}},
+			"https://avatars.yandex.net/get-music-content/1/a/400x400"},
+		{"https kept", []album{{CoverURI: "https://avatars.yandex.net/get-music-content/1/a/%%"}},
+			"https://avatars.yandex.net/get-music-content/1/a/400x400"},
+		{"first cover wins", []album{{Title: "no art"}, {CoverURI: "avatars.yandex.net/x/%%"}},
+			"https://avatars.yandex.net/x/400x400"},
+		{"none", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := albumCoverURL(tc.albums); got != tc.want {
+				t.Errorf("albumCoverURL() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
