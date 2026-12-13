@@ -630,9 +630,10 @@ type artist struct {
 }
 
 type album struct {
-	ID    uint64 `json:"id"`
-	Title string `json:"title"`
-	Year  int    `json:"year"`
+	ID       uint64 `json:"id"`
+	Title    string `json:"title"`
+	Year     int    `json:"year"`
+	CoverURI string `json:"coverUri"`
 }
 
 type apiError struct {

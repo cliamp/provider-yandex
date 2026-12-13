@@ -30,7 +30,7 @@ type Track struct {
 	DirSourced bool // true when expanded from a [[dir]] playlist section; re-derived on load, never persisted
 
 	EmbeddedLyrics string // embedded lyrics from local file tags, when present
-	AlbumArtURL    string // file:// URL for cached embedded album art, when present
+	AlbumArtURL    string // file:// for cached embedded art, or the provider's public HTTPS cover
 
 	// ProviderMeta holds provider-specific key-value pairs.
 	// Keys are namespaced by provider, e.g. "navidrome.id", "jellyfin.id".
