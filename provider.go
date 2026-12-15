@@ -59,8 +59,10 @@ type waveState struct {
 	keys      []string          // "trackId:albumId" keys for continuation requests
 	keyByID   map[string]string // canonical track ID (RealID or ID) -> "trackId:albumId"
 
-	extending    bool   // a continuation fetch is in flight
-	extendedFrom string // yandex id of the tail track we already continued past
+	extending    bool            // a continuation fetch is in flight
+	extendedFrom string          // yandex id we already continued past
+	fresh        map[string]bool // ids appended by the last successful extend
+	queued       int             // wave length the live queue should reach after that extend
 }
 
 // Provider implements playlist.Provider and provider.Searcher for Yandex Music.
@@ -513,11 +515,12 @@ func (p *Provider) report(track playlist.Track, playedSeconds int, waveEvent str
 }
 
 // extendWave fetches the next rotor batch and appends its playable tracks to
-// the live queue when track is the tail of the current wave and the queue is
-// that wave with nothing playable after it. Repeat, shuffle, and play-next
-// count as tracks that follow, so the list grows when that play order is
-// exhausted. Tracks are recorded only after queue.add accepts them. A failed
-// host call leaves the session unchanged so the same tail can retry.
+// the live queue when track belongs to the current wave and that queue has
+// nothing playable after it. Shuffle, repeat, and play-next count as tracks
+// that follow, so the list grows when that play order is exhausted, whichever
+// wave track came last. Tracks are recorded only after queue.add accepts
+// them. A failed host call leaves the session unchanged so the same track can
+// retry.
 func (p *Provider) extendWave(track playlist.Track) {
 	id := yandexTrackID(track)
 	if id == "" {
@@ -530,10 +533,6 @@ func (p *Provider) extendWave(track playlist.Track) {
 		return
 	}
 	if _, ok := w.lookupKey(id); !ok {
-		p.mu.Unlock()
-		return
-	}
-	if len(w.tracks) == 0 || yandexTrackID(w.tracks[len(w.tracks)-1]) != id {
 		p.mu.Unlock()
 		return
 	}
@@ -550,7 +549,7 @@ func (p *Provider) extendWave(track playlist.Track) {
 		p.mu.Unlock()
 	}()
 
-	if !p.queueIsWaveTail(w) {
+	if !p.queueIsWaveTail(w, id) {
 		return
 	}
 
@@ -590,6 +589,11 @@ func (p *Provider) extendWave(track playlist.Track) {
 		}
 		w.tracks = append(w.tracks, accepted...)
 		w.extendedFrom = id
+		w.fresh = make(map[string]bool, len(accepted))
+		for _, tr := range accepted {
+			w.fresh[yandexTrackID(tr)] = true
+		}
+		w.queued = len(w.tracks)
 		p.mu.Unlock()
 		return
 	}
@@ -597,8 +601,10 @@ func (p *Provider) extendWave(track playlist.Track) {
 
 // queueIsWaveTail reports whether the live queue is this wave and has nothing
 // playable after the current track. Another playlist that merely ends on a
-// wave track does not qualify.
-func (p *Provider) queueIsWaveTail(w *waveState) bool {
+// wave track does not qualify. A track from the batch just appended does not
+// qualify until the player has those tracks in the queue, so a shuffle of
+// that batch cannot request another one before the first lands.
+func (p *Provider) queueIsWaveTail(w *waveState, playing string) bool {
 	more, err := queueHasNext()
 	if err != nil || more {
 		return false
@@ -613,6 +619,9 @@ func (p *Provider) queueIsWaveTail(w *waveState) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.wave != w {
+		return false
+	}
+	if w.fresh[playing] && len(rows) < w.queued {
 		return false
 	}
 	for _, row := range rows {

@@ -10,7 +10,7 @@ cliamp setup yandex
 cliamp --provider yandex
 ```
 
-Provide an OAuth token for your Yandex Music account. The plugin lists playlists, liked tracks and the personal wave. It also reports playback and synchronizes favorites. The account determines playback availability. When Моя волна reaches its last loaded track and nothing follows, the plugin fetches the next batch and appends it.
+Provide an OAuth token for your Yandex Music account. The plugin lists playlists, liked tracks and the personal wave. It also reports playback and synchronizes favorites. The account determines playback availability. When nothing follows the track that is playing, including after shuffle reorders the list, the plugin fetches the next batch and appends it.
 
 ## Configuration
 

@@ -299,6 +299,63 @@ func TestWaveExtendsWhenNothingFollows(t *testing.T) {
 	}
 }
 
+func TestWaveExtendsWhenShuffleEndsEarly(t *testing.T) {
+	p, log := newTestProvider(t, [][]track{
+		{{ID: "1", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Albums: []album{{ID: 13}}}},
+		{{ID: "4", Title: "four", Available: true, Albums: []album{{ID: 14}}}},
+		{{ID: "5", Title: "five", Available: true, Albums: []album{{ID: 15}}}},
+	})
+	if _, err := p.Tracks(wavePlaylistID); err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	var added []string
+	stubQueue(t, func() bool { return false }, &added)
+
+	// Shuffle saved an earlier row for last. The list still has songs below it.
+	if err := p.ReportNowPlaying(waveTrack("1"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying error = %v", err)
+	}
+	if len(added) != 1 || added[0] != pluginTrackPrefix+"4" {
+		t.Fatalf("queue.add = %v, want %s4", added, pluginTrackPrefix)
+	}
+	if got := log.count("/rotor/session/session-1/tracks"); got != 3 {
+		t.Fatalf("continuations = %d, want 3", got)
+	}
+
+	// The new track starts before the player has the rest of that batch.
+	short := cliamp.Call
+	cliamp.Call = func(op string, params, result any) error {
+		if op == "queue.list" {
+			raw, err := json.Marshal([]map[string]string{
+				{"path": pluginTrackPrefix + "1"},
+				{"path": pluginTrackPrefix + "2"},
+				{"path": pluginTrackPrefix + "3"},
+			})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, result)
+		}
+		return short(op, params, result)
+	}
+	if err := p.ReportNowPlaying(waveTrack("4"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(new) error = %v", err)
+	}
+	if got := log.count("/rotor/session/session-1/tracks"); got != 3 {
+		t.Fatalf("continuations before the batch lands = %d, want 3", got)
+	}
+
+	cliamp.Call = short
+	if err := p.ReportNowPlaying(waveTrack("2"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(later end) error = %v", err)
+	}
+	if len(added) != 2 || added[1] != pluginTrackPrefix+"5" {
+		t.Fatalf("second queue.add = %v, want %s5", added, pluginTrackPrefix)
+	}
+}
+
 func TestWaveExtendRetriesWhenQueueAddFails(t *testing.T) {
 	p, log := newTestProvider(t, [][]track{
 		{{ID: "1", Albums: []album{{ID: 11}}}},
@@ -519,11 +576,15 @@ func stubQueue(t *testing.T, hasNext func() bool, added *[]string) {
 			}
 			return json.Unmarshal(raw, result)
 		case "queue.list":
-			raw, err := json.Marshal([]map[string]string{
+			rows := []map[string]string{
 				{"path": pluginTrackPrefix + "1"},
 				{"path": pluginTrackPrefix + "2"},
 				{"path": pluginTrackPrefix + "3"},
-			})
+			}
+			for _, path := range *added {
+				rows = append(rows, map[string]string{"path": path})
+			}
+			raw, err := json.Marshal(rows)
 			if err != nil {
 				return err
 			}
