@@ -13,6 +13,7 @@ import (
 
 	"github.com/cliamp/provider-yandex/playlist"
 	"github.com/cliamp/provider-yandex/provider"
+	cliamp "github.com/cliamp/provider-yandex/sdk"
 )
 
 func writeResult(w http.ResponseWriter, v any) {
@@ -53,8 +54,7 @@ func newTestProvider(t *testing.T, waveBatches [][]track) (*Provider, *requestLo
 			Queue     []string          `json:"queue"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
-		log.queues = append(log.queues, body.Queue)
-		idx := len(log.queues)
+		idx := log.addQueue(body.Queue)
 		if idx >= len(waveBatches) {
 			writeResult(w, map[string]any{"sequence": []any{}, "batchId": "batch-end"})
 			return
@@ -101,6 +101,13 @@ func (l *requestLog) add(path string, body any) {
 	if body != nil {
 		l.bodies = append(l.bodies, body)
 	}
+}
+
+func (l *requestLog) addQueue(q []string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.queues = append(l.queues, append([]string(nil), q...))
+	return len(l.queues)
 }
 
 func (l *requestLog) count(path string) int {
@@ -195,6 +202,354 @@ func TestWavePlaybackFeedback(t *testing.T) {
 	}
 	if len(types) != 2 || types[0] != rotorTrackStarted || types[1] != rotorTrackFinished {
 		t.Errorf("feedback types = %v, want [trackStarted trackFinished]", types)
+	}
+}
+
+func TestWaveExtendsWhenNothingFollows(t *testing.T) {
+	p, log := newTestProvider(t, [][]track{
+		{{ID: "1", Title: "one", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Title: "two", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Title: "three", Albums: []album{{ID: 13}}}},
+		{{ID: "4", Title: "four", Available: true, Albums: []album{{ID: 14}}}},
+		{{ID: "5", Title: "five", Available: true, Albums: []album{{ID: 15}}}},
+	})
+	loaded, err := p.Tracks(wavePlaylistID)
+	if err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	if len(loaded) != 3 {
+		t.Fatalf("loaded %d tracks, want 3", len(loaded))
+	}
+
+	hasNext := true
+	var added []string
+	stubQueue(t, func() bool { return hasNext }, &added)
+
+	if err := p.ReportNowPlaying(waveTrack("1"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(early) error = %v", err)
+	}
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(tail, more queued) error = %v", err)
+	}
+	if got := log.count("/rotor/session/session-1/tracks"); got != 2 {
+		t.Fatalf("continuations while tracks remain = %d, want 2", got)
+	}
+	if len(added) != 0 {
+		t.Fatalf("queue.add calls while tracks remain = %d, want 0", len(added))
+	}
+
+	hasNext = false
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(tail) error = %v", err)
+	}
+	if got := log.count("/rotor/session/session-1/tracks"); got != 3 {
+		t.Fatalf("continuations after the tail = %d, want 3", got)
+	}
+	if len(log.queues) < 3 || strings.Join(log.queues[2], ",") != "1:11,2:12,3:13" {
+		t.Errorf("extend queue = %v, want 1:11,2:12,3:13", log.queues)
+	}
+	if len(added) != 1 || added[0] != pluginTrackPrefix+"4" {
+		t.Fatalf("queue.add = %v, want [%s4]", added, pluginTrackPrefix)
+	}
+	// The same tail must not fetch another batch.
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("second ReportNowPlaying(tail) error = %v", err)
+	}
+	if got := log.count("/rotor/session/session-1/tracks"); got != 3 {
+		t.Fatalf("continuations after a repeated tail = %d, want 3", got)
+	}
+
+	// A track the host stored without metadata still belongs to the wave.
+	tail := playlist.Track{Path: pluginTrackPrefix + "4", Title: "four"}
+	if err := p.ReportNowPlaying(tail, 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(plugin path) error = %v", err)
+	}
+	if len(added) != 2 || added[1] != pluginTrackPrefix+"5" {
+		t.Fatalf("second queue.add = %v, want %s5", added, pluginTrackPrefix)
+	}
+	var feedback bool
+	for _, b := range log.bodies {
+		if fb, ok := b.(*rotorFeedback); ok && fb.Event.TrackID == "4:14" && fb.Event.Type == rotorTrackStarted {
+			feedback = true
+		}
+	}
+	if !feedback {
+		t.Error("plugin path did not send wave feedback")
+	}
+	if !p.CanReportPlayback(tail) || !p.CanFavoriteTrack(tail) {
+		t.Error("plugin path was not recognized as a Yandex track")
+	}
+	if err := p.ReportScrobble(tail, 10, 180, true); err != nil {
+		t.Fatalf("ReportScrobble(plugin path) error = %v", err)
+	}
+
+	if err := p.ReportNowPlaying(playlist.Track{Title: "local"}, 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying(local) error = %v", err)
+	}
+	if len(added) != 2 {
+		t.Fatalf("local track appended wave tracks: %v", added)
+	}
+
+	got, err := p.Tracks(wavePlaylistID)
+	if err != nil {
+		t.Fatalf("Tracks(wave) after extend error = %v", err)
+	}
+	if len(got) != 5 {
+		t.Fatalf("cached wave has %d tracks, want 5", len(got))
+	}
+}
+
+func TestWaveExtendRetriesWhenQueueAddFails(t *testing.T) {
+	p, log := newTestProvider(t, [][]track{
+		{{ID: "1", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Albums: []album{{ID: 13}}}},
+		{{ID: "4", Title: "four", Available: true, Albums: []album{{ID: 14}}}},
+		{{ID: "5", Title: "five", Available: true, Albums: []album{{ID: 15}}}},
+	})
+	if _, err := p.Tracks(wavePlaylistID); err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	var added []string
+	failAdd := true
+	stubQueue(t, func() bool { return false }, &added)
+	prev := cliamp.Call
+	cliamp.Call = func(op string, params, result any) error {
+		if op == "queue.add" && failAdd {
+			failAdd = false
+			return fmt.Errorf("queue.add rejected")
+		}
+		return prev(op, params, result)
+	}
+
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying error = %v", err)
+	}
+	got, err := p.Tracks(wavePlaylistID)
+	if err != nil {
+		t.Fatalf("Tracks error = %v", err)
+	}
+	if len(got) != 3 || len(added) != 0 {
+		t.Fatalf("rejected batch was kept: tracks=%d added=%v", len(got), added)
+	}
+
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("retry ReportNowPlaying error = %v", err)
+	}
+	got, err = p.Tracks(wavePlaylistID)
+	if err != nil {
+		t.Fatalf("Tracks after retry error = %v", err)
+	}
+	if len(added) != 1 || added[0] != pluginTrackPrefix+"5" {
+		t.Fatalf("retry queue.add = %v, want %s5", added, pluginTrackPrefix)
+	}
+	if len(got) != 4 || yandexTrackID(got[len(got)-1]) != "5" {
+		t.Fatalf("wave after retry = %d tracks ending %q", len(got), yandexTrackID(got[len(got)-1]))
+	}
+	if log.count("/rotor/session/session-1/tracks") != 4 {
+		t.Fatalf("continuations = %d, want 4", log.count("/rotor/session/session-1/tracks"))
+	}
+}
+
+func TestWaveExtendSkipsUnplayableBatch(t *testing.T) {
+	p, log := newTestProvider(t, [][]track{
+		{{ID: "1", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Albums: []album{{ID: 13}}}},
+		{{ID: "4", Available: false, Albums: []album{{ID: 14}}}},
+		{{ID: "5", Title: "five", Available: true, Albums: []album{{ID: 15}}}},
+	})
+	if _, err := p.Tracks(wavePlaylistID); err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	var added []string
+	stubQueue(t, func() bool { return false }, &added)
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying error = %v", err)
+	}
+	if len(added) != 1 || added[0] != pluginTrackPrefix+"5" {
+		t.Fatalf("queue.add = %v, want playable %s5", added, pluginTrackPrefix)
+	}
+	if len(log.queues) < 4 || !strings.Contains(strings.Join(log.queues[3], ","), "4:14") {
+		t.Errorf("follow-up queue = %v, want key 4:14 recorded", log.queues)
+	}
+	got, err := p.Tracks(wavePlaylistID)
+	if err != nil {
+		t.Fatalf("Tracks error = %v", err)
+	}
+	for _, tr := range got {
+		if yandexTrackID(tr) == "4" {
+			t.Fatal("unplayable track was added to the wave")
+		}
+	}
+}
+
+func TestWaveExtendIgnoresOtherPlaylist(t *testing.T) {
+	p, log := newTestProvider(t, [][]track{
+		{{ID: "1", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Available: true, Albums: []album{{ID: 13}}}},
+		{{ID: "4", Available: true, Albums: []album{{ID: 14}}}},
+	})
+	if _, err := p.Tracks(wavePlaylistID); err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	prev := cliamp.Call
+	t.Cleanup(func() { cliamp.Call = prev })
+	cliamp.Call = func(op string, params, result any) error {
+		switch op {
+		case "queue.get":
+			raw, _ := json.Marshal(map[string]any{"has_next": false})
+			return json.Unmarshal(raw, result)
+		case "queue.list":
+			raw, _ := json.Marshal([]map[string]string{{"path": "/music/likes.mp3"}})
+			return json.Unmarshal(raw, result)
+		default:
+			return fmt.Errorf("unexpected host call %s", op)
+		}
+	}
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("ReportNowPlaying error = %v", err)
+	}
+	if got := log.count("/rotor/session/session-1/tracks"); got != 2 {
+		t.Fatalf("continuations = %d, want 2", got)
+	}
+}
+
+func TestWaveExtendConcurrentWithRefresh(t *testing.T) {
+	p, _ := newTestProvider(t, [][]track{
+		{{ID: "1", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Albums: []album{{ID: 13}}}},
+		{{ID: "4", Available: true, Albums: []album{{ID: 14}}}},
+	})
+	if _, err := p.Tracks(wavePlaylistID); err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	var added []string
+	var mu sync.Mutex
+	prev := cliamp.Call
+	t.Cleanup(func() { cliamp.Call = prev })
+	cliamp.Call = func(op string, params, result any) error {
+		switch op {
+		case "queue.get":
+			raw, err := json.Marshal(map[string]any{"has_next": false})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, result)
+		case "queue.list":
+			raw, err := json.Marshal([]map[string]string{{"path": pluginTrackPrefix + "3"}})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, result)
+		case "queue.add":
+			mu.Lock()
+			added = append(added, "add")
+			mu.Unlock()
+			return nil
+		default:
+			return fmt.Errorf("unexpected host call %s", op)
+		}
+	}
+	tail := waveTrack("3")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = p.ReportNowPlaying(tail, 0, true)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = p.ReportScrobble(tail, time.Second, 3*time.Minute, true)
+		}()
+		go func() {
+			defer wg.Done()
+			p.Refresh()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestYandexTrackID(t *testing.T) {
+	cases := []struct {
+		track playlist.Track
+		want  string
+	}{
+		{playlist.Track{ProviderMeta: map[string]string{provider.MetaYandexID: "9"}}, "9"},
+		{playlist.Track{Path: pluginTrackPrefix + "42"}, "42"},
+		{playlist.Track{Path: pluginTrackPrefix + "a%2Fb"}, ""},
+		{playlist.Track{Path: TrackURIPrefix + "7"}, "7"},
+		{playlist.Track{Path: pluginTrackPrefix + "1/2"}, ""},
+		{playlist.Track{Path: "plugin://other/1"}, ""},
+		{playlist.Track{Path: pluginTrackPrefix}, ""},
+		{playlist.Track{Path: TrackURIPrefix}, ""},
+		{playlist.Track{Path: pluginTrackPrefix + "1?x"}, ""},
+		{playlist.Track{Path: pluginTrackPrefix + "1#x"}, ""},
+		{playlist.Track{Path: pluginTrackPrefix + "1%3Fx"}, ""},
+		{playlist.Track{Path: pluginTrackPrefix + "1%23x"}, ""},
+		{playlist.Track{Title: "no"}, ""},
+	}
+	for _, tc := range cases {
+		if got := yandexTrackID(tc.track); got != tc.want {
+			t.Errorf("yandexTrackID(%q) = %q, want %q", tc.track.Path, got, tc.want)
+		}
+	}
+}
+
+func waveTrack(id string) playlist.Track {
+	return playlist.Track{
+		Path:         TrackURIPrefix + id,
+		ProviderMeta: map[string]string{provider.MetaYandexID: id},
+	}
+}
+
+func stubQueue(t *testing.T, hasNext func() bool, added *[]string) {
+	t.Helper()
+	prev := cliamp.Call
+	t.Cleanup(func() { cliamp.Call = prev })
+	cliamp.Call = func(op string, params, result any) error {
+		switch op {
+		case "queue.get":
+			raw, err := json.Marshal(map[string]any{"has_next": hasNext()})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, result)
+		case "queue.list":
+			raw, err := json.Marshal([]map[string]string{
+				{"path": pluginTrackPrefix + "1"},
+				{"path": pluginTrackPrefix + "2"},
+				{"path": pluginTrackPrefix + "3"},
+			})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(raw, result)
+		case "queue.add":
+			raw, err := json.Marshal(params)
+			if err != nil {
+				return err
+			}
+			var body struct {
+				Track struct {
+					Path   string `json:"path"`
+					Stream bool   `json:"stream"`
+				} `json:"track"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return err
+			}
+			if !body.Track.Stream {
+				t.Errorf("queue.add %s stream = false", body.Track.Path)
+			}
+			*added = append(*added, body.Track.Path)
+			return nil
+		default:
+			return fmt.Errorf("unexpected host call %s", op)
+		}
 	}
 }
 

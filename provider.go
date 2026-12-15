@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/cliamp/provider-yandex/playlist"
 	"github.com/cliamp/provider-yandex/provider"
+	cliamp "github.com/cliamp/provider-yandex/sdk"
 )
 
 var (
@@ -23,6 +25,11 @@ var (
 // paths are URIs; the player resolves them to fresh signed stream URLs at
 // play time (see ResolveSource).
 const TrackURIPrefix = "yandex:track:"
+
+// pluginTrackPrefix is the path the player stores for a resolved track.
+// Tracks appended to the live queue must use it so playback goes through
+// provider.resolve.
+const pluginTrackPrefix = "plugin://yandex/"
 
 const (
 	likedPlaylistID    = "likes"
@@ -51,6 +58,9 @@ type waveState struct {
 	tracks    []playlist.Track
 	keys      []string          // "trackId:albumId" keys for continuation requests
 	keyByID   map[string]string // canonical track ID (RealID or ID) -> "trackId:albumId"
+
+	extending    bool   // a continuation fetch is in flight
+	extendedFrom string // yandex id of the tail track we already continued past
 }
 
 // Provider implements playlist.Provider and provider.Searcher for Yandex Music.
@@ -352,16 +362,22 @@ func (p *Provider) toPlaylistTracks(remote []track) []playlist.Track {
 func trackKeys(ts []track) []string {
 	keys := make([]string, 0, len(ts))
 	for _, t := range ts {
-		id := string(t.ID)
-		if id == "" {
-			continue
+		if key, ok := rotorKey(t); ok {
+			keys = append(keys, key)
 		}
-		if len(t.Albums) > 0 && t.Albums[0].ID != 0 {
-			id = id + ":" + strconv.FormatUint(t.Albums[0].ID, 10)
-		}
-		keys = append(keys, id)
 	}
 	return keys
+}
+
+func rotorKey(t track) (string, bool) {
+	id := string(t.ID)
+	if id == "" {
+		return "", false
+	}
+	if len(t.Albums) > 0 && t.Albums[0].ID != 0 {
+		id = id + ":" + strconv.FormatUint(t.Albums[0].ID, 10)
+	}
+	return id, true
 }
 
 func (w *waveState) indexTrackKeys(ts []track) {
@@ -444,12 +460,16 @@ func (p *Provider) resolveStreamURL(trackID string, force bool) (string, error) 
 
 // CanReportPlayback implements provider.PlaybackReporter.
 func (p *Provider) CanReportPlayback(track playlist.Track) bool {
-	return track.Meta(provider.MetaYandexID) != ""
+	return yandexTrackID(track) != ""
 }
 
 // ReportNowPlaying implements provider.PlaybackReporter.
+// When this track is part of the wave and the live queue has nothing after
+// it, the next rotor batch is appended before the track finishes.
 func (p *Provider) ReportNowPlaying(track playlist.Track, _ time.Duration, _ bool) error {
-	return p.report(track, 0, rotorTrackStarted)
+	err := p.report(track, 0, rotorTrackStarted)
+	p.extendWave(track)
+	return err
 }
 
 // ReportScrobble implements provider.PlaybackReporter.
@@ -460,17 +480,17 @@ func (p *Provider) ReportScrobble(track playlist.Track, elapsed, _ time.Duration
 // report posts play-audio stats and, when the track belongs to the active
 // wave session, a rotor feedback event so the wave adapts to real listening.
 func (p *Provider) report(track playlist.Track, playedSeconds int, waveEvent string) error {
-	id := track.Meta(provider.MetaYandexID)
+	id := yandexTrackID(track)
 	if id == "" {
 		return nil
 	}
 	p.mu.Lock()
 	uid := p.userID
-	var wave *waveState
-	var waveKey string
+	var sessionID, batchID, waveKey string
 	if p.wave != nil {
 		if k, ok := p.wave.lookupKey(id); ok {
-			wave = p.wave
+			sessionID = p.wave.sessionID
+			batchID = p.wave.batchID
 			waveKey = k
 		}
 	}
@@ -482,24 +502,261 @@ func (p *Provider) report(track playlist.Track, playedSeconds int, waveEvent str
 	if err := p.api.reportPlayback(ctx, uid, id, track.DurationSecs, playedSeconds); err != nil {
 		return fmt.Errorf("report playback: %w", err)
 	}
-	if wave == nil {
+	if waveKey == "" {
 		return nil
 	}
 	return p.api.rotorWaveFeedback(
-		ctx, wave.sessionID, wave.batchID, waveEvent,
+		ctx, sessionID, batchID, waveEvent,
 		waveKey,
 		float64(track.DurationSecs), float64(playedSeconds),
 	)
 }
 
+// extendWave fetches the next rotor batch and appends its playable tracks to
+// the live queue when track is the tail of the current wave and the queue is
+// that wave with nothing playable after it. Repeat, shuffle, and play-next
+// count as tracks that follow, so the list grows when that play order is
+// exhausted. Tracks are recorded only after queue.add accepts them. A failed
+// host call leaves the session unchanged so the same tail can retry.
+func (p *Provider) extendWave(track playlist.Track) {
+	id := yandexTrackID(track)
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	w := p.wave
+	if w == nil || w.extending || w.extendedFrom == id {
+		p.mu.Unlock()
+		return
+	}
+	if _, ok := w.lookupKey(id); !ok {
+		p.mu.Unlock()
+		return
+	}
+	if len(w.tracks) == 0 || yandexTrackID(w.tracks[len(w.tracks)-1]) != id {
+		p.mu.Unlock()
+		return
+	}
+	w.extending = true
+	sessionID := w.sessionID
+	keys := append([]string(nil), w.keys...)
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		if p.wave == w {
+			w.extending = false
+		}
+		p.mu.Unlock()
+	}()
+
+	if !p.queueIsWaveTail(w) {
+		return
+	}
+
+	// A batch of unavailable tracks must not stick the tail and stop the wave.
+	// Bound the skips so one now-playing report cannot walk the radio forever.
+	const maxUnplayableBatches = 3
+	for range maxUnplayableBatches {
+		batch, bid, err := p.api.rotorWaveTracks(context.Background(), sessionID, nil, keys)
+		if err != nil || p.waveGone(w) {
+			return
+		}
+		if len(batch) == 0 {
+			p.mu.Lock()
+			if p.wave == w {
+				w.extendedFrom = id
+			}
+			p.mu.Unlock()
+			return
+		}
+
+		accepted, commit, ok := p.enqueuePlayable(w, batch)
+		if !ok || p.waveGone(w) {
+			return
+		}
+		p.mu.Lock()
+		if p.wave != w {
+			p.mu.Unlock()
+			return
+		}
+		w.batchID = bid
+		w.keys = append(w.keys, commit...)
+		w.indexCommitted(batch, commit)
+		keys = append([]string(nil), w.keys...)
+		if len(accepted) == 0 {
+			p.mu.Unlock()
+			continue
+		}
+		w.tracks = append(w.tracks, accepted...)
+		w.extendedFrom = id
+		p.mu.Unlock()
+		return
+	}
+}
+
+// queueIsWaveTail reports whether the live queue is this wave and has nothing
+// playable after the current track. Another playlist that merely ends on a
+// wave track does not qualify.
+func (p *Provider) queueIsWaveTail(w *waveState) bool {
+	more, err := queueHasNext()
+	if err != nil || more {
+		return false
+	}
+	var rows []struct {
+		Path string            `json:"path"`
+		Meta map[string]string `json:"meta"`
+	}
+	if err := cliamp.Call("queue.list", map[string]any{}, &rows); err != nil || len(rows) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.wave != w {
+		return false
+	}
+	for _, row := range rows {
+		id := yandexTrackID(playlist.Track{Path: row.Path, ProviderMeta: row.Meta})
+		if _, ok := w.lookupKey(id); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// waveGone reports whether Refresh replaced the session w was fetched for.
+func (p *Provider) waveGone(w *waveState) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.wave != w
+}
+
+// enqueuePlayable appends the playable tracks of batch that the host accepts.
+// commit lists rotor keys for accepted tracks and for tracks that were not
+// offered to the queue (unavailable or erroneous), so the next fetch does not
+// repeat them. ok is false when the session was replaced or queue.add failed
+// before any track was accepted; the caller then leaves the session unchanged.
+func (p *Provider) enqueuePlayable(w *waveState, batch []track) (accepted []playlist.Track, commit []string, ok bool) {
+	type offer struct {
+		track playlist.Track
+		key   string
+	}
+	var playable []offer
+	skipped := map[string]bool{}
+	for _, remote := range batch {
+		key, hasKey := rotorKey(remote)
+		converted := p.toPlaylistTracks([]track{remote})
+		if len(converted) == 0 || converted[0].Unplayable {
+			if hasKey {
+				skipped[key] = true
+			}
+			continue
+		}
+		if !hasKey {
+			continue
+		}
+		playable = append(playable, offer{track: converted[0], key: key})
+	}
+	acceptedKeys := map[string]bool{}
+	for _, item := range playable {
+		if p.waveGone(w) {
+			return nil, nil, false
+		}
+		if err := enqueueWaveTrack(item.track); err != nil {
+			if len(accepted) == 0 {
+				return nil, nil, false
+			}
+			break
+		}
+		accepted = append(accepted, item.track)
+		acceptedKeys[item.key] = true
+	}
+	for _, remote := range batch {
+		key, hasKey := rotorKey(remote)
+		if !hasKey {
+			continue
+		}
+		if skipped[key] || acceptedKeys[key] {
+			commit = append(commit, key)
+		}
+	}
+	return accepted, commit, true
+}
+
+// indexCommitted records rotor keys that were kept from batch.
+func (w *waveState) indexCommitted(batch []track, commit []string) {
+	keep := map[string]bool{}
+	for _, key := range commit {
+		keep[key] = true
+	}
+	var kept []track
+	for _, tr := range batch {
+		key, ok := rotorKey(tr)
+		if ok && keep[key] {
+			kept = append(kept, tr)
+		}
+	}
+	w.indexTrackKeys(kept)
+}
+
+func queueHasNext() (bool, error) {
+	var state struct {
+		HasNext bool `json:"has_next"`
+	}
+	if err := cliamp.Call("queue.get", map[string]any{}, &state); err != nil {
+		return false, err
+	}
+	return state.HasNext, nil
+}
+
+func enqueueWaveTrack(track playlist.Track) error {
+	id := yandexTrackID(track)
+	if id == "" {
+		return fmt.Errorf("yandex: track has no id")
+	}
+	return cliamp.Call("queue.add", map[string]any{
+		"track": map[string]any{
+			"path":          pluginTrackPrefix + url.PathEscape(id),
+			"title":         track.Title,
+			"artist":        track.Artist,
+			"album":         track.Album,
+			"genre":         track.Genre,
+			"year":          track.Year,
+			"track_number":  track.TrackNumber,
+			"duration":      track.DurationSecs,
+			"stream":        true,
+			"album_art_url": track.AlbumArtURL,
+		},
+	}, nil)
+}
+
+// yandexTrackID returns the catalog id carried in metadata or in a player path.
+// Tracks appended with queue.add come back as plugin://yandex/<id> without metadata.
+func yandexTrackID(track playlist.Track) string {
+	if id := track.Meta(provider.MetaYandexID); id != "" {
+		return id
+	}
+	if rest, ok := strings.CutPrefix(track.Path, pluginTrackPrefix); ok {
+		id, err := url.PathUnescape(rest)
+		if err != nil || id == "" || strings.ContainsAny(id, "/?#") {
+			return ""
+		}
+		return id
+	}
+	if rest, ok := strings.CutPrefix(track.Path, TrackURIPrefix); ok && rest != "" && !strings.ContainsAny(rest, "/?#") {
+		return rest
+	}
+	return ""
+}
+
 // CanFavoriteTrack reports whether track belongs to Yandex Music.
 func (p *Provider) CanFavoriteTrack(track playlist.Track) bool {
-	return track.Meta(provider.MetaYandexID) != ""
+	return yandexTrackID(track) != ""
 }
 
 // SetTrackFavorite likes or unlikes a track on the Yandex Music service.
 func (p *Provider) SetTrackFavorite(ctx context.Context, track playlist.Track, favorite bool) error {
-	id := track.Meta(provider.MetaYandexID)
+	id := yandexTrackID(track)
 	if id == "" {
 		return fmt.Errorf("yandex: track has no id")
 	}
