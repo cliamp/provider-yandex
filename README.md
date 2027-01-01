@@ -35,6 +35,15 @@ cliamp plugins install ./yandex.wasm
 
 The unit tests use local fixtures and no personal account. To update an installation from GitHub, run `cliamp plugins update yandex`.
 
+## Credits
+
+[@lkaliturin220-svg](https://github.com/lkaliturin220-svg) built the original Yandex Music provider in cliamp before the move to WebAssembly. See [bjarneo/cliamp#398](https://github.com/bjarneo/cliamp/pull/398).
+
+Additional contributors in cliamp before the move to WebAssembly:
+
+- Sergei Zhukov, [@srgrsj](https://github.com/srgrsj), fixed string and numeric artist IDs in [bjarneo/cliamp#509](https://github.com/bjarneo/cliamp/pull/509).
+- [@savcheg](https://github.com/savcheg) added liked-track favorite sync in [bjarneo/cliamp#758](https://github.com/bjarneo/cliamp/pull/758).
+
 ## License
 
 The source derives from the cliamp provider. See [LICENSE](LICENSE).
