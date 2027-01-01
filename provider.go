@@ -549,7 +549,8 @@ func (p *Provider) extendWave(track playlist.Track) {
 		p.mu.Unlock()
 	}()
 
-	if !p.queueIsWaveTail(w, id) {
+	beforeLen, ok := p.queueIsWaveTail(w, id)
+	if !ok {
 		return
 	}
 
@@ -593,44 +594,45 @@ func (p *Provider) extendWave(track playlist.Track) {
 		for _, tr := range accepted {
 			w.fresh[yandexTrackID(tr)] = true
 		}
-		w.queued = len(w.tracks)
+		w.queued = beforeLen + len(accepted)
 		p.mu.Unlock()
 		return
 	}
 }
 
 // queueIsWaveTail reports whether the live queue is this wave and has nothing
-// playable after the current track. Another playlist that merely ends on a
-// wave track does not qualify. A track from the batch just appended does not
-// qualify until the player has those tracks in the queue, so a shuffle of
-// that batch cannot request another one before the first lands.
-func (p *Provider) queueIsWaveTail(w *waveState, playing string) bool {
+// playable after the current track, along with the current live queue length.
+// Another playlist that merely ends on a wave track does not qualify. A track
+// from the batch just appended does not qualify until the player has those
+// tracks in the queue, so a shuffle of that batch cannot request another one
+// before the first lands.
+func (p *Provider) queueIsWaveTail(w *waveState, playing string) (int, bool) {
 	more, err := queueHasNext()
 	if err != nil || more {
-		return false
+		return 0, false
 	}
 	var rows []struct {
 		Path string            `json:"path"`
 		Meta map[string]string `json:"meta"`
 	}
 	if err := cliamp.Call("queue.list", map[string]any{}, &rows); err != nil || len(rows) == 0 {
-		return false
+		return 0, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.wave != w {
-		return false
+		return 0, false
 	}
 	if w.fresh[playing] && len(rows) < w.queued {
-		return false
+		return 0, false
 	}
 	for _, row := range rows {
 		id := yandexTrackID(playlist.Track{Path: row.Path, ProviderMeta: row.Meta})
 		if _, ok := w.lookupKey(id); !ok {
-			return false
+			return 0, false
 		}
 	}
-	return true
+	return len(rows), true
 }
 
 // waveGone reports whether Refresh replaced the session w was fetched for.

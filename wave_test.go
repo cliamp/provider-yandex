@@ -356,6 +356,64 @@ func TestWaveExtendsWhenShuffleEndsEarly(t *testing.T) {
 	}
 }
 
+func TestWaveExtendsAfterTrackRemovedFromQueue(t *testing.T) {
+	p, _ := newTestProvider(t, [][]track{
+		{{ID: "1", Albums: []album{{ID: 11}}}},
+		{{ID: "2", Albums: []album{{ID: 12}}}},
+		{{ID: "3", Albums: []album{{ID: 13}}}},
+		{{ID: "4", Title: "four", Available: true, Albums: []album{{ID: 14}}}},
+		{{ID: "5", Title: "five", Available: true, Albums: []album{{ID: 15}}}},
+	})
+	if _, err := p.Tracks(wavePlaylistID); err != nil {
+		t.Fatalf("Tracks(wave) error = %v", err)
+	}
+	// Simulate the user deleting track 1 from the live queue before extending.
+	queue := []string{pluginTrackPrefix + "2", pluginTrackPrefix + "3"}
+	prev := cliamp.Call
+	t.Cleanup(func() { cliamp.Call = prev })
+	cliamp.Call = func(op string, params, result any) error {
+		switch op {
+		case "queue.get":
+			raw, _ := json.Marshal(map[string]any{"has_next": false})
+			return json.Unmarshal(raw, result)
+		case "queue.list":
+			rows := make([]map[string]string, len(queue))
+			for i, path := range queue {
+				rows[i] = map[string]string{"path": path}
+			}
+			raw, _ := json.Marshal(rows)
+			return json.Unmarshal(raw, result)
+		case "queue.add":
+			raw, _ := json.Marshal(params)
+			var body struct {
+				Track struct {
+					Path string `json:"path"`
+				} `json:"track"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return err
+			}
+			queue = append(queue, body.Track.Path)
+			return nil
+		default:
+			return fmt.Errorf("unexpected host call %s", op)
+		}
+	}
+
+	if err := p.ReportNowPlaying(waveTrack("3"), 0, true); err != nil {
+		t.Fatalf("first extend error = %v", err)
+	}
+	if len(queue) != 3 || queue[2] != pluginTrackPrefix+"4" {
+		t.Fatalf("queue after first extend = %v, want track 4 appended", queue)
+	}
+	if err := p.ReportNowPlaying(playlist.Track{Path: pluginTrackPrefix + "4"}, 0, true); err != nil {
+		t.Fatalf("second extend error = %v", err)
+	}
+	if len(queue) != 4 || queue[3] != pluginTrackPrefix+"5" {
+		t.Fatalf("queue after second extend = %v, want track 5 appended", queue)
+	}
+}
+
 func TestWaveExtendRetriesWhenQueueAddFails(t *testing.T) {
 	p, log := newTestProvider(t, [][]track{
 		{{ID: "1", Albums: []album{{ID: 11}}}},
